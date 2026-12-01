@@ -9,6 +9,7 @@ use crate::PrimaryKey;
 use crate::ShippingLabel;
 use crate::table::PrimaryId;
 use crate::vs_index::CountR;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -28,7 +29,7 @@ pub(crate) type FtsStatsR = anyhow::Result<FtsStats>;
 pub(crate) enum FtsIndex {
     AddDocument {
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     },
     RemoveDocument {
@@ -61,7 +62,7 @@ pub(crate) trait FtsIndexExt {
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> anyhow::Result<()>;
     async fn remove_document(
@@ -84,7 +85,7 @@ impl FtsIndexExt for mpsc::Sender<FtsIndex> {
     async fn add_document(
         &self,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> anyhow::Result<()> {
         Ok(self

@@ -21,6 +21,7 @@ use crate::memory::Allocate;
 use crate::memory::Memory;
 use crate::memory::MemoryExt;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexId;
 use crate::table::Table;
 use crate::table::TableSearch;
@@ -377,17 +378,35 @@ async fn process<T, B>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            // Must not be dropped before the insert is done, or a remove of the row may run first
-            // and leave the vector indexed.
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => add_vector(backend.as_ref(), &partition, &size, primary_id, embedding).await,
+        }) => {
+            add_vector(
+                backend.as_ref(),
+                &partition,
+                &size,
+                primary_id,
+                embedding,
+                shipping_label,
+            )
+            .await
+        }
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => remove_vector(backend.as_ref(), &partition, &params, &size, primary_id).await,
+        }) => {
+            remove_vector(
+                backend.as_ref(),
+                &partition,
+                &params,
+                &size,
+                primary_id,
+                shipping_label,
+            )
+            .await
+        }
 
         Message::Search(VsIndexSearch::Ann {
             embedding,
@@ -430,7 +449,8 @@ async fn add_vector<B: DiskannBackend>(
     partition: &Partition<B>,
     size: &AtomicUsize,
     primary_id: PrimaryId,
-    embedding: Vector,
+    embedding: Arc<Vector>,
+    shipping_label: ShippingLabel,
 ) {
     if let Err(err) = partition
         .index
@@ -444,6 +464,7 @@ async fn add_vector<B: DiskannBackend>(
     {
         warn!("add_vector: failed to insert vector: {err}");
     } else {
+        shipping_label.commit();
         size.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -454,6 +475,7 @@ async fn remove_vector<B: DiskannBackend>(
     params: &DiskannParams,
     size: &AtomicUsize,
     primary_id: PrimaryId,
+    shipping_label: ShippingLabel,
 ) {
     if let Err(err) = partition
         .index
@@ -468,6 +490,7 @@ async fn remove_vector<B: DiskannBackend>(
     {
         warn!("remove_vector: failed to delete vector: {err}");
     } else {
+        shipping_label.commit();
         size.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -740,8 +763,8 @@ mod tests {
         )
         .unwrap();
 
-        let embeddings: Vec<Vector> = (0..5)
-            .map(|i| Vector::from(vec![i as f32, i as f32]))
+        let embeddings: Vec<_> = (0..5)
+            .map(|i| Arc::new(Vector::from(vec![i as f32, i as f32])))
             .collect();
 
         let backend = inmem::InmemBackend::new();
@@ -763,6 +786,7 @@ mod tests {
                 &size,
                 PrimaryId::from(i as u64),
                 embedding,
+                ShippingLabel::empty(),
             )
             .await;
         }

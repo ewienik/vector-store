@@ -23,6 +23,7 @@ use crate::pattern_index::PatternIndex;
 use crate::pattern_index::PatternIndexExt;
 use crate::perf;
 use crate::shipping_label::Applied;
+use crate::shipping_label::Retry;
 use crate::table::Operation;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -31,8 +32,10 @@ use crate::vs_index::VsIndexModify;
 use crate::vs_index::VsIndexModifyExt;
 use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
@@ -62,11 +65,15 @@ impl IndexStatus {
 }
 
 pub(crate) trait IndexDispatch {
+    fn mutation_in_flow(&self) -> impl Future<Output = NonZeroUsize> + Send {
+        async move { perf::mutations_in_flow() }
+    }
+
     fn add_vector(
         &self,
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
-        _vector: Vector,
+        _vector: Arc<Vector>,
         _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
@@ -79,7 +86,7 @@ pub(crate) trait IndexDispatch {
         &self,
         _partition_id: PartitionId,
         _primary_id: PrimaryId,
-        _document: String,
+        _document: Arc<String>,
         _shipping_label: ShippingLabel,
     ) -> impl Future<Output = IndexStatus> + Send {
         async move {
@@ -106,7 +113,7 @@ impl IndexDispatch for mpsc::Sender<VsIndexModify> {
         &self,
         partition_id: PartitionId,
         primary_id: PrimaryId,
-        vector: Vector,
+        vector: Arc<Vector>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         VsIndexModifyExt::add_vector(self, partition_id, primary_id, vector, shipping_label)
@@ -137,7 +144,7 @@ impl IndexDispatch for mpsc::Sender<FtsIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         FtsIndexExt::add_document(self, primary_id, document, shipping_label)
@@ -166,7 +173,7 @@ impl IndexDispatch for mpsc::Sender<PatternIndex> {
         &self,
         _partition_id: PartitionId,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     ) -> IndexStatus {
         PatternIndexExt::add_document(self, primary_id, document, shipping_label)
@@ -255,6 +262,12 @@ where
             debug!("starting");
             let mut in_flight = InFlight::new();
 
+            let (tx_retry, mut rx_retry) = mpsc::unbounded_channel();
+            let retry_semaphore = Arc::new(Semaphore::new(index.mutation_in_flow().await.get()));
+            let reserve_retry = async move || -> Option<Retry> {
+                let permit = Arc::clone(&retry_semaphore).acquire_owned().await.ok()?;
+                Some(Retry::new(permit, tx_retry.downgrade()))
+            };
             while !rx.is_closed() {
                 tokio::select! {
                     db_row = db_rows.recv() => {
@@ -272,12 +285,23 @@ where
                         if operations.is_empty() {
                             shipping_label.commit();
                         } else {
-                            if process_operations(operations, &index, &mut in_flight, shipping_label, &metrics, &key).await.is_dead() {
+                            if process_operations(operations, &index, &mut in_flight, shipping_label, &reserve_retry, &metrics, &key).await.is_dead() {
                                 error!("Index for {key:?} disappeared while processing a row");
                                 break;
                             }
                         }
                     }
+
+                    shipping_label = rx_retry.recv() => {
+                        let Some(shipping_label) = shipping_label else {
+                            break;
+                        };
+                        if process_label(shipping_label, &index).await.is_dead() {
+                            error!("Index for {key:?} disappeared while processing a retry");
+                            break;
+                        }
+                    }
+
                     _ = rx.recv() => { }
                 }
             }
@@ -326,6 +350,7 @@ async fn process_operations<I: IndexDispatch>(
     index: &I,
     in_flight: &mut InFlight,
     mut shipping_label: ShippingLabel,
+    reserve_retry: &impl AsyncFn() -> Option<Retry>,
     metrics: &Metrics,
     index_key: &IndexKey,
 ) -> IndexStatus {
@@ -338,13 +363,20 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+                let vector = Arc::new(vector);
+                let Some(retry) = reserve_retry().await else {
+                    return IndexStatus::Dead;
+                };
+                let Some(shipping_label) = shipping_label
+                    .take()
+                    .applying(in_flight.add(primary_id))
+                    .add_vector(partition_id, primary_id, Arc::clone(&vector), retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .add_vector(
-                        partition_id,
-                        primary_id,
-                        vector,
-                        shipping_label.take().applying(in_flight.add(primary_id)),
-                    )
+                    .add_vector(partition_id, primary_id, vector, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -366,13 +398,20 @@ async fn process_operations<I: IndexDispatch>(
                 is_update,
             } => {
                 let op_label = if is_update { OP_UPDATE } else { OP_INSERT };
+                let document = Arc::new(document);
+                let Some(retry) = reserve_retry().await else {
+                    return IndexStatus::Dead;
+                };
+                let Some(shipping_label) = shipping_label
+                    .take()
+                    .applying(in_flight.add(primary_id))
+                    .add_document(partition_id, primary_id, Arc::clone(&document), retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .add_document(
-                        partition_id,
-                        primary_id,
-                        document,
-                        shipping_label.take().applying(in_flight.add(primary_id)),
-                    )
+                    .add_document(partition_id, primary_id, document, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -393,10 +432,21 @@ async fn process_operations<I: IndexDispatch>(
             } => {
                 in_flight.wait(primary_id).await;
 
+                let Some(retry) = reserve_retry().await else {
+                    return IndexStatus::Dead;
+                };
+
                 // The index applies the removal apart from the add, which may go to another
                 // partition, so the removal marks the index too.
+                let Some(shipping_label) = shipping_label
+                    .marker()
+                    .remove_value(partition_id, primary_id, retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .remove_value(partition_id, primary_id, shipping_label.marker())
+                    .remove_value(partition_id, primary_id, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -409,8 +459,19 @@ async fn process_operations<I: IndexDispatch>(
             } => {
                 in_flight.wait(primary_id).await;
 
+                let Some(retry) = reserve_retry().await else {
+                    return IndexStatus::Dead;
+                };
+
+                let Some(shipping_label) = shipping_label
+                    .take()
+                    .remove_value(partition_id, primary_id, retry)
+                    .await
+                else {
+                    return IndexStatus::Dead;
+                };
                 if index
-                    .remove_value(partition_id, primary_id, shipping_label.take())
+                    .remove_value(partition_id, primary_id, shipping_label)
                     .await
                     .is_dead()
                 {
@@ -434,6 +495,26 @@ async fn process_operations<I: IndexDispatch>(
     }
 
     IndexStatus::Live
+}
+
+async fn process_label<I: IndexDispatch>(shipping_label: ShippingLabel, index: &I) -> IndexStatus {
+    if let Some((partition_id, primary_id, vector)) = shipping_label.as_add_vector() {
+        index
+            .add_vector(partition_id, primary_id, vector, shipping_label)
+            .await
+    } else if let Some((partition_id, primary_id, document)) = shipping_label.as_add_document() {
+        index
+            .add_document(partition_id, primary_id, document, shipping_label)
+            .await
+    } else if let Some((partition_id, primary_id)) = shipping_label.as_remove_value() {
+        index
+            .remove_value(partition_id, primary_id, shipping_label)
+            .await
+    } else {
+        debug!("retry for unknown type: {shipping_label:?}");
+        shipping_label.commit();
+        IndexStatus::Live
+    }
 }
 
 #[cfg(test)]
@@ -611,7 +692,7 @@ mod tests {
         };
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
         assert!(shipping_label.is_fullscan());
 
         drop(tx_db_rows);
@@ -688,7 +769,7 @@ mod tests {
         };
         assert_eq!(primary_id, 2.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
         drop(shipping_label);
 
         drop(tx_db_rows);
@@ -783,7 +864,7 @@ mod tests {
         };
         assert_eq!(primary_id, 3.into());
         assert_eq!(partition_id, 3.into());
-        assert_eq!(embedding, vec![4.].into());
+        assert_eq!(embedding.as_ref(), &vec![4.].into());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());
@@ -947,7 +1028,7 @@ mod tests {
         };
         assert_eq!(primary_id, 1.into());
         assert_eq!(partition_id, 2.into());
-        assert_eq!(embedding, vec![10.].into());
+        assert_eq!(embedding.as_ref(), &vec![10.].into());
         let insert = shipping_label;
 
         // Second: remove half of the update
@@ -977,7 +1058,7 @@ mod tests {
         assert!(shipping_label.is_empty());
         assert_eq!(primary_id, 5.into());
         assert_eq!(partition_id, 4.into());
-        assert_eq!(embedding, vec![20.].into());
+        assert_eq!(embedding.as_ref(), &vec![20.].into());
 
         drop(tx_db_rows);
         assert!(rx_index.recv().await.is_none());

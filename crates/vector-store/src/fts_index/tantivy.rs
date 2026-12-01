@@ -485,7 +485,7 @@ mod tests {
         sender
             .add_document(
                 primary.into(),
-                content.into(),
+                Arc::new(content.into()),
                 ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await
@@ -527,7 +527,7 @@ mod tests {
             sender
                 .add_document(
                     (segment * docs_per_segment + doc).into(),
-                    format!("segment {segment} document {doc} body text"),
+                    Arc::new(format!("segment {segment} document {doc} body text")),
                     ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await
@@ -749,7 +749,7 @@ mod tests {
             sender
                 .add_document(
                     primary.into(),
-                    "content".into(),
+                    Arc::new("content".into()),
                     ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await

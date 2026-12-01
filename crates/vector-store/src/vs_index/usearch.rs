@@ -19,6 +19,7 @@ use crate::memory::Allocate;
 use crate::memory::Memory;
 use crate::memory::MemoryExt;
 use crate::perf;
+use crate::shipping_label::ShippingLabel;
 use crate::table::IndexId;
 use crate::table::PartitionId;
 use crate::table::PrimaryId;
@@ -1033,9 +1034,15 @@ fn process<I, T>(
         Message::Modify(VsIndexModify::AddVector {
             primary_id,
             embedding,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => add(partition, primary_id, &embedding, &size),
+        }) => match validator::embedding_dimensions(&embedding, dimensions) {
+            Ok(()) => add(partition, primary_id, &embedding, &size, shipping_label),
+            Err(err) => {
+                warn!("process: unable to add vector: {err}");
+                shipping_label.commit();
+            }
+        },
 
         Message::Search(VsIndexSearch::Ann {
             embedding,
@@ -1074,9 +1081,9 @@ fn process<I, T>(
 
         Message::Modify(VsIndexModify::RemoveVector {
             primary_id,
-            shipping_label: _shipping_label,
+            shipping_label,
             ..
-        }) => remove(partition, primary_id, &size),
+        }) => remove(partition, primary_id, &size, shipping_label),
 
         Message::Modify(VsIndexModify::RemovePartition { .. }) => unreachable!(),
     }
@@ -1103,6 +1110,7 @@ fn add<I>(
     primary_id: PrimaryId,
     embedding: &Vector,
     size: &AtomicUsize,
+    shipping_label: ShippingLabel,
 ) where
     I: UsearchIndex + Send + Sync + 'static,
 {
@@ -1111,20 +1119,26 @@ fn add<I>(
     } else {
         partition.size.fetch_add(1, Ordering::Relaxed);
         size.fetch_add(1, Ordering::Relaxed);
+        shipping_label.commit();
     }
 }
 
 #[hotpath::measure]
-fn remove<I>(partition: &PartitionState<I>, row_id: PrimaryId, size: &AtomicUsize)
-where
+fn remove<I>(
+    partition: &PartitionState<I>,
+    row_id: PrimaryId,
+    size: &AtomicUsize,
+    shipping_label: ShippingLabel,
+) where
     I: UsearchIndex + Send + Sync + 'static,
 {
     match partition.idx.remove(row_id) {
         Err(err) => warn!("remove: unable to remove embeddings: {err}"),
-        Ok(false) => {}
+        Ok(false) => shipping_label.commit(),
         Ok(true) => {
             size.fetch_sub(1, Ordering::Relaxed);
             partition.size.fetch_sub(1, Ordering::Relaxed);
+            shipping_label.commit();
         }
     }
 }
@@ -1380,7 +1394,7 @@ mod tests {
                         .add_vector(
                             partition_id,
                             id.into(),
-                            vec![0.0f32; dimensions.get()].into(),
+                            Arc::new(vec![0.0f32; dimensions.get()].into()),
                             ShippingLabel::empty(),
                         )
                         .await
@@ -1461,7 +1475,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1470,7 +1484,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 2.into(),
-                vec![2., -2., 2.].into(),
+                Arc::new(vec![2., -2., 2.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1479,7 +1493,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![3., 3., 3.].into(),
+                Arc::new(vec![3., 3., 3.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1532,7 +1546,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 3.into(),
-                vec![2.1, -2.1, 2.1].into(),
+                Arc::new(vec![2.1, -2.1, 2.1].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1624,7 +1638,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vector.clone().into(),
+                Arc::new(vector.clone().into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1818,7 +1832,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await
@@ -1838,7 +1852,7 @@ mod tests {
             .add_vector(
                 partition_id,
                 1.into(),
-                vec![1., 1., 1.].into(),
+                Arc::new(vec![1., 1., 1.].into()),
                 ShippingLabel::empty(),
             )
             .await

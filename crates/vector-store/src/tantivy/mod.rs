@@ -141,8 +141,16 @@ impl Writer {
     }
 
     /// Waits for the merges of the writer and drops it.
-    fn finish(self) -> tantivy::Result<()> {
-        self.writer.wait_merging_threads()
+    fn finish(mut self) -> tantivy::Result<()> {
+        let result = self.writer.wait_merging_threads();
+        if result.is_ok() {
+            self.uncommitted_docs_shipping_labels
+                .drain(..)
+                .for_each(|shipping_label| {
+                    shipping_label.commit();
+                });
+        }
+        result
     }
 
     /// Whether the merge policy still has segments of the index to merge. Tantivy merges
@@ -202,9 +210,16 @@ impl ReaderInner {
             Ok(opstamp) => {
                 reload_state.reload_failed = false;
                 reload_state.reloaded_opstamp = opstamp;
-                reload_state
-                    .unsearchable_docs
-                    .retain(|committed, _| *committed > opstamp);
+                reload_state.unsearchable_docs.retain(|committed, guards| {
+                    if *committed > opstamp {
+                        true
+                    } else {
+                        guards.drain(..).for_each(|guard| {
+                            guard.commit();
+                        });
+                        false
+                    }
+                });
             }
             Err(err) => {
                 reload_state.reload_failed = true;
@@ -287,13 +302,15 @@ impl Reader {
     }
 
     /// Holds the guards until a reload makes its documents searchable.
-    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, guards: Vec<ShippingLabel>) {
+    fn drop_guards_when_searchable(&self, commit_opstamp: Opstamp, mut guards: Vec<ShippingLabel>) {
         let mut reload_state = self.inner.reload_state.lock().unwrap();
         // The watch callback of this commit may have reloaded before the guards got here.
         if commit_opstamp > reload_state.reloaded_opstamp {
             reload_state
                 .unsearchable_docs
                 .insert(commit_opstamp, guards);
+        } else {
+            guards.drain(..).for_each(|guard| guard.commit());
         }
     }
 }
@@ -436,7 +453,7 @@ fn add_document(
     writer: &mut Writer,
     schema: &Schema,
     primary_id: PrimaryId,
-    document: String,
+    document: Arc<String>,
     shipping_label: ShippingLabel,
 ) {
     let doc = create_doc(schema, primary_id, &document);
@@ -463,7 +480,7 @@ fn remove_document(
 enum Mutation {
     Add {
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         shipping_label: ShippingLabel,
     },
     Remove {
@@ -672,7 +689,7 @@ where
     pub(crate) async fn add_document(
         &mut self,
         primary_id: PrimaryId,
-        document: String,
+        document: Arc<String>,
         mut shipping_label: ShippingLabel,
     ) {
         if !self.can_allocate_memory() {
@@ -912,7 +929,7 @@ mod tests {
         indexes
             .add_document(
                 1.into(),
-                "first".into(),
+                Arc::new("first".into()),
                 ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await;
@@ -927,7 +944,7 @@ mod tests {
         indexes
             .add_document(
                 2.into(),
-                "second".into(),
+                Arc::new("second".into()),
                 ShippingLabel::empty().with_in_progress_guard(tx),
             )
             .await;
@@ -950,7 +967,7 @@ mod tests {
             for primary in 0..=u64::MAX {
                 busy.add_document(
                     primary.into(),
-                    "text".into(),
+                    Arc::new("text".into()),
                     ShippingLabel::empty().with_in_progress_guard(busy_tx.clone()),
                 )
                 .await;
@@ -961,7 +978,7 @@ mod tests {
             other
                 .add_document(
                     0.into(),
-                    "text".into(),
+                    Arc::new("text".into()),
                     ShippingLabel::empty().with_in_progress_guard(tx),
                 )
                 .await;
@@ -992,7 +1009,7 @@ mod tests {
                 indexes
                     .add_document(
                         primary.into(),
-                        "text".into(),
+                        Arc::new("text".into()),
                         ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                     )
                     .await;

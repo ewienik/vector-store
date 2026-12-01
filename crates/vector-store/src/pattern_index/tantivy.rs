@@ -178,7 +178,7 @@ pub(crate) fn new(
                             shipping_label,
                         } => {
                             let document =
-                                gram::framed(&config.case_sensitive.fold(document));
+                                Arc::new(gram::framed(&config.case_sensitive.fold(document.as_ref().clone())));
                             indexes.add_document(primary_id, document, shipping_label).await;
                         }
                         PatternIndex::RemoveDocument {
@@ -229,9 +229,9 @@ pub(crate) fn new(
 mod tests {
     use super::*;
     use crate::CaseSensitive;
-    use crate::ShippingLabel;
     use crate::memory::Allocate;
     use crate::pattern_index::PatternIndexExt;
+    use crate::shipping_label::ShippingLabel;
     use crate::table::MockTableSearch;
     use crate::tantivy::test_support::make_index_key;
     use crate::tantivy::test_support::make_memory_actor;
@@ -307,7 +307,7 @@ mod tests {
             sender
                 .add_document(
                     primary.into(),
-                    content.into(),
+                    Arc::new(content.into()),
                     ShippingLabel::empty().with_in_progress_guard(tx),
                 )
                 .await
