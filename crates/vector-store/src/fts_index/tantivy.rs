@@ -30,6 +30,7 @@ use crate::tantivy::build_schema;
 use crate::worker::Worker;
 use crate::worker::WorkerExt;
 use anyhow::anyhow;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -323,7 +324,7 @@ pub(crate) fn new(
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
-    commit_threshold: usize,
+    commit_threshold: NonZeroUsize,
 ) -> mpsc::Sender<FtsIndex> {
     let (tx, mut rx) = mpsc::channel::<FtsIndex>(perf::channel_size().into());
     tokio::spawn(async move {
@@ -445,7 +446,7 @@ mod tests {
     use super::super::actor::FtsIndexExt;
 
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
     fn make_configuration() -> FtsIndexConfiguration {
         FtsIndexConfiguration {
@@ -521,7 +522,7 @@ mod tests {
     async fn add_committed_segment(sender: &mpsc::Sender<FtsIndex>, segment: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         // Reaching the commit threshold forces a commit, and each commit adds a new segment.
-        let docs_per_segment = TEST_COMMIT_THRESHOLD as u64;
+        let docs_per_segment = TEST_COMMIT_THRESHOLD.get() as u64;
         for doc in 0..docs_per_segment {
             sender
                 .add_document(
@@ -744,7 +745,7 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::channel(1);
 
-        for primary in 1..=TEST_COMMIT_THRESHOLD as u64 {
+        for primary in 1..=TEST_COMMIT_THRESHOLD.get() as u64 {
             sender
                 .add_document(
                     primary.into(),
@@ -762,7 +763,7 @@ mod tests {
         rx.recv().await;
         let count = sender.count(make_index_key()).await.unwrap();
 
-        assert_eq!(count, TEST_COMMIT_THRESHOLD);
+        assert_eq!(count, TEST_COMMIT_THRESHOLD.get());
     }
 
     async fn try_highlight(

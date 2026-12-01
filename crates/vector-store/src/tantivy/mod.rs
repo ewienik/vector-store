@@ -20,6 +20,7 @@ use anyhow::anyhow;
 use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::mem;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -50,7 +51,7 @@ use tokio::sync::watch;
 use tracing::error;
 
 pub(crate) const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
-pub(crate) const MAX_UNCOMMITTED_THRESHOLD: usize = 10_000;
+pub(crate) const MAX_UNCOMMITTED_THRESHOLD: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// Indexing threads shared by the writers of all the indexes, one per worker.
 /// A writer holds one while it lives, so they cap the writers alive at once.
@@ -645,7 +646,7 @@ where
         worker: async_channel::Sender<Worker>,
         memory: mpsc::Sender<Memory>,
         commit_interval: Duration,
-        commit_threshold: usize,
+        commit_threshold: NonZeroUsize,
         new_index: F,
     ) -> Self {
         let allocate_rx = memory.subscribe_allocate().await;
@@ -656,7 +657,11 @@ where
             table,
             worker,
             commit_interval,
-            commit_threshold,
+            commit_threshold: commit_threshold.get().min(
+                perf::mutations_in_flow()
+                    .midpoint(NonZeroUsize::new(1).unwrap())
+                    .get(),
+            ),
             indexes: BTreeMap::new(),
             allocate_rx,
             allocate_prev: Allocate::Can,
@@ -844,7 +849,7 @@ mod tests {
     use crate::table::MockTableSearch;
     use crate::worker;
 
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
 
     async fn make_indexes() -> Indexes<
@@ -983,7 +988,7 @@ mod tests {
         for _ in 0..cap + 2 {
             let mut indexes = make_indexes().await;
             // Reaching the threshold starts the write of the index.
-            for primary in 0..TEST_COMMIT_THRESHOLD as u64 {
+            for primary in 0..TEST_COMMIT_THRESHOLD.get() as u64 {
                 indexes
                     .add_document(
                         primary.into(),

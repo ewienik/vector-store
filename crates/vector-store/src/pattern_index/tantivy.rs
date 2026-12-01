@@ -27,6 +27,7 @@ use crate::worker::Worker;
 use crate::worker::WorkerExt;
 use anyhow::anyhow;
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -147,7 +148,7 @@ pub(crate) fn new(
     worker: async_channel::Sender<Worker>,
     memory: mpsc::Sender<Memory>,
     commit_interval: Duration,
-    commit_threshold: usize,
+    commit_threshold: NonZeroUsize,
 ) -> mpsc::Sender<PatternIndex> {
     let (tx, mut rx) = mpsc::channel::<PatternIndex>(perf::channel_size().into());
     tokio::spawn(async move {
@@ -241,7 +242,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     const TEST_COMMIT_INTERVAL: Duration = Duration::from_millis(50);
-    const TEST_COMMIT_THRESHOLD: usize = 3;
+    const TEST_COMMIT_THRESHOLD: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 
     fn make_sender_with_memory(
         table: Arc<RwLock<MockTableSearch>>,
