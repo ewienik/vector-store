@@ -6555,6 +6555,7 @@ dependencies = [
  "utoipa-axum",
  "utoipa-swagger-ui",
  "uuid",
+ "vector-store",
 ]
 
 [[package]]
