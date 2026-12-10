@@ -905,7 +905,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(1);
         indexes
-            .add_document(1.into(), "first".into(), ShippingLabel::fullscan(tx))
+            .add_document(
+                1.into(),
+                "first".into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await;
         commit_until_searchable(&indexes, rx).await;
         let index = indexes.get(&key).unwrap();
@@ -916,7 +920,11 @@ mod tests {
         // The next write gets a writer again.
         let (tx, rx) = mpsc::channel(1);
         indexes
-            .add_document(2.into(), "second".into(), ShippingLabel::fullscan(tx))
+            .add_document(
+                2.into(),
+                "second".into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await;
         commit_until_searchable(&indexes, rx).await;
 
@@ -938,7 +946,7 @@ mod tests {
                 busy.add_document(
                     primary.into(),
                     "text".into(),
-                    ShippingLabel::fullscan(busy_tx.clone()),
+                    ShippingLabel::empty().with_in_progress_guard(busy_tx.clone()),
                 )
                 .await;
             }
@@ -946,7 +954,11 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let write_other = async {
             other
-                .add_document(0.into(), "text".into(), ShippingLabel::fullscan(tx))
+                .add_document(
+                    0.into(),
+                    "text".into(),
+                    ShippingLabel::empty().with_in_progress_guard(tx),
+                )
                 .await;
             commit_until_searchable(&other, rx).await;
         };
@@ -976,7 +988,7 @@ mod tests {
                     .add_document(
                         primary.into(),
                         "text".into(),
-                        ShippingLabel::fullscan(tx.clone()),
+                        ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                     )
                     .await;
             }

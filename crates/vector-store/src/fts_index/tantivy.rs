@@ -482,7 +482,11 @@ mod tests {
     async fn add_doc(sender: &mpsc::Sender<FtsIndex>, primary: u64, content: &str) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .add_document(primary.into(), content.into(), ShippingLabel::fullscan(tx))
+            .add_document(
+                primary.into(),
+                content.into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await
             .unwrap();
         rx.recv().await;
@@ -491,7 +495,10 @@ mod tests {
     async fn rm_doc(sender: &mpsc::Sender<FtsIndex>, primary: u64) {
         let (tx, mut rx) = mpsc::channel(1);
         sender
-            .remove_document(primary.into(), ShippingLabel::fullscan(tx))
+            .remove_document(
+                primary.into(),
+                ShippingLabel::empty().with_in_progress_guard(tx),
+            )
             .await
             .unwrap();
         rx.recv().await;
@@ -520,7 +527,7 @@ mod tests {
                 .add_document(
                     (segment * docs_per_segment + doc).into(),
                     format!("segment {segment} document {doc} body text"),
-                    ShippingLabel::fullscan(tx.clone()),
+                    ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await
                 .unwrap();
@@ -742,7 +749,7 @@ mod tests {
                 .add_document(
                     primary.into(),
                     "content".into(),
-                    ShippingLabel::fullscan(tx.clone()),
+                    ShippingLabel::empty().with_in_progress_guard(tx.clone()),
                 )
                 .await
                 .unwrap();
